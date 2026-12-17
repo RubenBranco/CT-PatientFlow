@@ -20,63 +20,65 @@
 
 ## Abstract
 
-Developing effective deep learning models for rare diseases can be constrained by limited access to high-quality, diverse clinical data. In neurodegenerative diseases like Amyotrophic Lateral Sclerosis (ALS), accurate prognostic models can guide intervention timing and extend patient survival. Synthetic data generation offers a potential solution to data scarcity, but existing methods for mixed-type longitudinal electronic health records (EHR) lack the fine-grained controllability needed to generate patient trajectories with specific clinical endpoints at specified times. We introduce CT-PatientFlow, a flow matching approach for generating mixed static and longitudinal EHR conditioned on clinical events at specific timesteps, built on the foundations of PatientFlow. CT-PatientFlow injects event and timing information through learned embeddings and strengthens adherence at sampling time via classifier-free guidance. We systematically evaluate conditioning adherence on a cohort of 1,560 ALS patients across event types, timing combinations, and latent initializations. Requested events occur in 98.5\% of generated trajectories, with 58\% achieving exact temporal accuracy; most deviations fall within one timestep of the target. To assess downstream utility, we scale generation to 100,000 samples ($\sim$73$\times$ the real dataset size) and train prognostic models under a Train-on-Synthetic, Test-on-Real protocol. Synthetic training consistently matches or exceeds real-data baselines across both unconditioned and conditioned variants. We find that downstream utility depends on the choice of conditioning events. These results show that while precise event control is achievable, converting controllability into improved utility depends on how conditioning events are selected.
+Synthetic data could enlarge the small cohorts used to train prognostic models in rare diseases such as Amyotrophic Lateral Sclerosis (ALS). However, generators of mixed-type longitudinal clinical data give little control over when events occur. CT-PatientFlow, a flow matching approach built on PatientFlow, generates static features and visit sequences jointly under events requested at chosen snapshots, using event embeddings and classifier-free guidance. We evaluate control, prognostic utility, fidelity and privacy on 1,520 of 1,560 ALS patients left after preprocessing. Control is precise for prompts copied from real patients (96 to 98% on time) and weaker over all event-snapshot combinations (88%), most of which no patient has. On these, adapted diffusion and GAN baselines place 48 and 59% on time. From 5,000 patients, every CT-PatientFlow cohort has a higher mean AUROC than real-data training on all five endpoints, and none is significantly worse at any size. Unconditioned cohorts gain 0.05 to 0.17 at 100,000 patients (73× the 1,370 training patients), significantly on four endpoints. At that size, the diffusion baseline gains 0.09 to 0.18, not significantly more than unconditioned cohorts. Conditioned cohorts gain significantly on at most one endpoint, or two without guidance, with fewer requests on time. They are closer to real patients than unconditioned cohorts on most fidelity measures but disclose more about training patients, and their membership-inference risk grows with release size. Large synthetic cohorts can improve the AUROC of prognostic models when real patients are few, and whether precise control can add to that gain remains open.
 
 ## Overview
 
-CT-PatientFlow is a generative framework for modeling longitudinal patient data using flow matching and variational autoencoder techniques. The framework is designed to generate realistic synthetic patient trajectories while preserving the statistical properties of the original data. This approach enables researchers to share synthetic datasets, and augment existing ones, that still maintain the utility of real patient data without compromising privacy. This package is a follow up paper from [PatientFlow](https://github.com/RubenBranco/PatientFlow), which extends PatientFlow to have clinical event conditioning.
+CT-PatientFlow generates synthetic patients with mixed-type static features and longitudinal visits, as [PatientFlow](https://github.com/RubenBranco/PatientFlow) does, and lets you request clinical events at chosen visits. It keeps PatientFlow's two variational autoencoders, which map patients to a static and a temporal latent space, and generates in those spaces with two flow matching vector fields trained together.
 
-### Key Contribution: Event-Conditioned Generation
+### Event Conditioning
 
-The primary extension in CT-PatientFlow is the integration of **clinical event conditioning** into the generative process. Unlike the original PatientFlow which generates unconditional patient trajectories, CT-PatientFlow allows conditioning the generation on specific clinical events that occur at particular timepoints during a patient's trajectory.
+1. **Prompt**: a sequence of (event type, visit index) pairs, the visit at which each event should first occur, and the number of visits.
+2. **Event embedding**: a learned embedding table, shared by both vector fields, maps each event type to a token (with padding, no-event and null tokens).
+3. **Static vector field**: adds a sinusoidal encoding of each event's visit to its token, relates the events by multi-head attention and pools them.
+4. **Temporal vector field**: a Transformer reads the event tokens, the completed static latent, the ODE time and the visit latents, with rotary positions and a causal attention mask.
+5. **Training examples**: the conditioned model trains on event prefixes, each ending just before a visit where a new event is first reached.
+6. **Classifier-free guidance**: during training, a patient's events are replaced by a learned null token with probability 0.1, so the same networks learn the conditional and the unconditional velocity. Sampling moves from the unconditional towards the conditional velocity by a guidance scale γ, on the events only (γ = 4 in the paper; γ = 1 is plain conditional sampling).
 
-**How Event Conditioning Works:**
+The paper also trains an unconditioned model (same architecture, no event input, full trajectories, sampled without guidance) and compares both with two baselines adapted to the same event conditions: TimeDiff, a diffusion model, and Health Gym, a Wasserstein GAN.
 
-1. **Event Representation**: Clinical events are represented as discrete tokens (e.g., E1, E2, ...) associated with specific timepoints in a patient's trajectory
-2. **Event Embedding**: Events are embedded using learnable embeddings and combined with temporal position information
-3. **Attention-Based Integration**: Event embeddings are incorporated into the flow matching vector fields via attention pooling mechanisms for the Static Vector Field, and incorporated into the sequence processed by the Transformer in the Temporal Vector Field
-4. **Conditional Generation**: The flow matching model learns to generate patient trajectories conditioned on:
-   - The types of events that will occur
-   - When these events occur in the trajectory
-   - The clinical context surrounding these events
+### What the Paper Evaluates
 
-**Benefits:**
-
-- **Targeted Synthesis**: Generate synthetic patients with specific clinical characteristics or event profiles
-- **Stratified Sampling**: Control the distribution of clinical events in synthetic cohorts
-- **Scenario Testing**: Evaluate clinical models under different event conditions
-- **Enhanced Realism**: Better capture the relationship between clinical events and disease progression
+- **Control**: how often requested events occur at the requested visit, over all event-visit combinations and for prompts copied from real patients, and how often events appear that were not requested.
+- **Prognostic utility**: classifiers for five ALS endpoints trained on synthetic cohorts of 1K to 100K patients and tested on 150 held-out real patients (Train on Synthetic, Test on Real), compared with real-data training by a paired patient-level bootstrap with Holm correction.
+- **Fidelity**: marginals, correlations, progression, clinical rules, missingness, events, diversity and a detection test.
+- **Privacy**: distances to the closest record, near-exact matches, membership and attribute inference, and the reproduction of rare event sequences.
 
 ## Installation
 
-### Basic Installation
+The results of the paper were produced with Python 3.11 and the package versions pinned in `setup.py`, on an NVIDIA RTX 3090 Ti with CUDA 12.
 
 ```bash
-# Clone the repository
 git clone https://github.com/RubenBranco/CT-PatientFlow.git
 cd CT-PatientFlow
 
-# Install the basic package
+# The package (models, data modules, analysis code)
 pip install -e .
-```
 
-### Installation with Experiment Dependencies
-
-To run the notebooks and experiments, additional dependencies are required:
-
-```bash
-# Install with extra dependencies for experiments
+# Everything the experiments need (training, generation, evaluation, figures)
 pip install -e ".[experiments]"
+
+# The TimeDiff baseline, and the tests
+pip install -e ".[experiments,timediff,dev]"
 ```
 
-### Additional Dependencies
+The package installs our extension of the Multi-Sequence Aggregate Similarity ([msas-pytorch](https://github.com/RubenBranco/msas-pytorch)) from GitHub, used by the fidelity analysis.
 
-Our extension of the Multi-Sequence Aggregate Similarity, used for quantitative analysis, can be found and installed [here](https://github.com/RubenBranco/msas-pytorch).
+## Data
 
-```bash
-# Install eMSAS for advanced similarity metrics
-pip install git+https://github.com/RubenBranco/msas-pytorch.git
-```
+The Lisbon ALS Clinic dataset is available under restricted access to ensure patients' rights to privacy and anonymity; access may be obtained by contacting Prof. Mamede de Carvalho (Faculdade de Medicina, Universidade de Lisboa). No patient data is in this repository.
+
+The scripts find the data and write their outputs through three environment variables (`ct_patientflow/paths.py`), so no machine path is written in the code:
+
+| Variable | What it points to | Default |
+|---|---|---|
+| `CT_PFLOW_DATA` | The restricted data folder: the patient split (`train.csv`, `test.csv`, `train_events.csv`, `test_events.csv`) and the data builds under `builds/` | `data` |
+| `CT_PFLOW_SNAPSHOTS` | The BRAINTEASER snapshot file the data builds are made from | `$CT_PFLOW_DATA/snapshots_critical_C1.csv` |
+| `CT_PFLOW_RESULTS` | The root of every output: models, generated datasets, prognosis runs, statistics, analyses, figures | `results` |
+
+Relative paths are taken from the current directory, so run everything from the root of the repository. `data/` and `results/` are ignored by git.
+
+`preprocessing_notebooks/build_dataset.py` builds the data the paper uses (`builds/backfill`) from the snapshot file: Height and Weight missing values take the mean of the training patients, and missing ALSFRS-R items are filled forward, then backward, within each patient. The patients of each split are those of the split files in `$CT_PFLOW_DATA`, so the split does not depend on the scikit-learn version.
 
 ## Data Format and Custom DataModules
 
@@ -101,7 +103,7 @@ Creating a custom DataModule that produces these tensor formats allows CT-Patien
 
 To implement a custom DataModule:
 
-1. Extend the `LightningDataModule` class as shown in `BrainteaserDataModuleWithEvents` (ct_patientflow/data.py:330-996). Ensure it has the necessary properties:
+1. Extend the `LightningDataModule` class as shown in `BrainteaserDataModuleWithEvents` (`ct_patientflow/data.py`). Ensure it has the necessary properties:
    - `.features` property of type `FeatureList` - defines all features with their types (categorical/continuous) and temporality (static/temporal)
    - `.max_visits` - maximum sequence length in the dataset
    - `.NO_EVENT_CLASS` and `.PADDING_EVENT_CLASS` - special event classes for padding and no-event scenarios (if using events)
@@ -114,7 +116,7 @@ To implement a custom DataModule:
 
 ### Experimental Dataset
 
-In our paper, we used a dataset of Amyotrophic Lateral Sclerosis (ALS) patients, collected at the Lisbon ALS clinic (Centro Hospitalar Lisboa Norte), consisting of a longitudinal cohort of 1560 patients regularly followed at the clinic. It is structured as a CSV file with each row representing an observation for a patient at a specific timepoint. The static columns (Gender, Age, NIV, ...) all have the same value across the referenced patient, while the temporal ones may change (P1 through P12).
+In our paper, we used a dataset of Amyotrophic Lateral Sclerosis (ALS) patients, collected at the Lisbon ALS clinic (Centro Hospitalar Lisboa Norte), consisting of a longitudinal cohort of 1,560 patients regularly followed at the clinic (1,520 after preprocessing: 1,370 for training and 150 held out). It is structured as a CSV file with each row representing an observation for a patient at a specific timepoint. The static columns (Gender, Age, NIV, ...) all have the same value across the referenced patient, while the temporal ones may change (P1 through P12).
 
 **Extension for Event Conditioning**: For this work, we augmented the dataset with clinical event annotations. Each observation can be associated with one or more clinical events that occurred at that timepoint, stored in an `events` column as a list of event identifiers. This enables the model to condition generation on specific clinical events.
 
@@ -138,31 +140,29 @@ Where:
 
 ## Project Structure
 
-The repository is organized as follows:
-
 ```
 CT-PatientFlow/
-├── docs/
-│   └── assets/                     # Documentation assets (architecture diagrams, etc.)
-├── ct_patientflow/                 # Core package
-│   ├── models/                     # Model implementations
-│   │   ├── ae.py                   # Variational autoencoder (PatientEmbeddedAE)
-│   │   ├── vec_fields.py           # Vector field models for flow matching
-│   │   └── transformer.py          # Transformer components with RoPE
-│   ├── data.py                     # Data handling utilities and DataModules
-│   └── metrics.py                  # Evaluation metrics (DetectorModule)
-├── preprocessing_notebooks/        # Data preprocessing scripts
-├── train_notebooks/                # Model training notebooks
-│   ├── train_autoencoder.ipynb     # VAE training
-│   ├── train_flow_matching.ipynb   # Event-conditioned flow matching
-│   └── train_unconditioned_flow_matching.ipynb  # Baseline unconditioned flow
-├── evaluation_notebooks/           # Evaluation scripts and notebooks
-│   ├── events_eval.ipynb           # Event-conditioned model evaluation
-│   ├── unconditioned_eval.ipynb    # Unconditioned model evaluation
-│   ├── generate_datasets_*.py      # Synthetic data generation scripts
-│   ├── run_metrics_*.py            # Metric computation scripts
-│   └── metrics_plots.py            # Visualization of metric comparisons
-└── setup.py                        # Package installation script
+├── ct_patientflow/                # The package
+│   ├── models/                    # VAE, vector fields, Transformer
+│   ├── data.py                    # Data modules
+│   ├── metrics.py                 # Prognostic classifier, event detector
+│   ├── guidance.py                # Classifier-free guidance and the ODE sampler
+│   ├── adherence.py               # Event control measures
+│   ├── bootstrap.py               # Paired patient-level bootstrap
+│   ├── augmentation.py            # Bootstrap, jitter and oversampling baselines
+│   ├── fidelity.py, privacy.py    # Fidelity and privacy measures
+│   ├── patient_frames.py, disclosure.py, provenance.py, paths.py
+│   ├── timediff.py                # Adapter for the TimeDiff baseline
+│   └── healthgym.py, healthgym_v1.py  # The Health Gym baseline
+├── preprocessing_notebooks/
+│   └── build_dataset.py           # Data builds
+├── train_notebooks/               # Training scripts: VAE, flows, TimeDiff, Health Gym
+├── evaluation_notebooks/          # Generation, prognosis, statistics, adherence, fidelity,
+│                                  # privacy, detection, counts, figures and table values
+├── scripts/                       # The paper's experiments, in order (see below)
+├── third_party/                   # Fetch scripts of the baselines' reference code
+├── tests/
+└── docs/                          # Baseline changes, output schema, sources of the tables
 ```
 
 ## Model Architecture
@@ -179,56 +179,58 @@ CT-PatientFlow consists of two main components trained sequentially:
 - Conditioned: `ct_patientflow.models.vec_fields.MLP` and `ct_patientflow.models.vec_fields.TransformerVecField`
 - Unconditioned: `ct_patientflow.models.vec_fields.UnconditionedMLP` and `ct_patientflow.models.vec_fields.UnconditionedTransformerVecField`
 
-## Reproducing Experiments
+## Reproducing the Paper
 
-### Preprocessing
+The numbered scripts in `scripts/` run every experiment of the paper with its exact arguments, from the data build to the figures. Set the three variables above, then run them in order. `DRY_RUN=1` prints each script's commands without running them.
 
-The data preprocessing pipeline prepares raw clinical data with event annotations:
+```bash
+export CT_PFLOW_DATA=/path/to/restricted/data
+export CT_PFLOW_SNAPSHOTS=/path/to/snapshots_critical_C1.csv
+export CT_PFLOW_RESULTS=/path/to/results
 
-- **preprocessing_notebooks/events_preprocessing.ipynb**: Processes raw clinical event data and integrates it with patient trajectories
+DRY_RUN=1 bash scripts/04_prognosis.sh   # see what a script runs
+bash scripts/01_build_data.sh
+```
 
-### Training
+| Script | What it produces | Cost (one RTX 3090 Ti) |
+|---|---|---|
+| `01_build_data.sh` | The data builds (`builds/backfill`, and `builds/forward` for the endpoint counts) | minutes, CPU |
+| `02_train.sh` | The VAE, the conditioned model (3 seeds) and the unconditioned model | 1.5 GPU h |
+| `03_generate.sh` | 20 datasets of each of 8 sizes (1K to 100K) for the three arms | 30 GPU h |
+| `04_prognosis.sh` | The prognostic classifiers of the real and synthetic arms, their statistics, and the step-budget check (the real arm trained for 1,024 epochs) | 110 h |
+| `05_adherence.sh` | Event control over all event-visit combinations (guidance scales 1, 2, 3, 4, 6; 3 seeds), real-patient prompts and no-event prompts | 3.5 GPU h |
+| `06_analyses.sh` | Fidelity, privacy, detection, endpoint counts and the data summary | under 1 h |
+| `07_augmentation.sh` | The augmentation arms (real plus synthetic; bootstrap, jitter and oversampling) | 10 h |
+| `08_full_trajectories.sh` | The conditioned model trained on full trajectories | 4.5 h |
+| `09_timediff.sh` | The TimeDiff baseline: training, generation, control, prognosis and analyses | 85 h |
+| `10_healthgym.sh` | The Health Gym baseline, the same, and the checks of its second-stage divergence | 50 h |
+| `11_guidance1.sh` | The conditioned cohorts sampled with guidance scale 1 | 55 h |
+| `12_paper.sh` | The figures and generated tables (`paper_figures.py`), and the values of the hand-typed tables and of numbers stated in the text (`paper_values.py`) | minutes, CPU |
 
-The training pipeline consists of two main stages:
+Script 08 needs 04, 09 needs 08, 10 needs 09, and 11 needs 05 and 09. Prognosis runs whose `run.json` exists are skipped, so an interrupted prognosis call can be repeated; training and generation refuse to overwrite their outputs. Every output records the arguments, data build and code (SHA-1) that made it.
 
-1. **train_notebooks/train_autoencoder.ipynb**
-   - Trains the variational autoencoder (`PatientEmbeddedAE`) for patient data compression
+By default, the scripts that describe real patients (`evaluate_fidelity.py`, `evaluate_privacy.py` and `endpoint_counts.py`) withhold a value that describes 1 to 4 patients, or give it as a bound (`ct_patientflow/disclosure.py`). The paper gives these values exactly, so the run scripts pass `--no-withhold`. `docs/output_schema.md` describes the prognosis runs, and `docs/paper_tables.md` names the output behind each table of the paper.
 
-2. **train_notebooks/train_flow_matching.ipynb**
-   - Trains event-conditioned flow matching models for mixed-type longitudinal clinical synthetic data generation
+## Baselines
 
-3. **train_notebooks/train_unconditioned_flow_matching.ipynb**
-   - Trains baseline flow matching models without event conditioning
+TimeDiff ([Tian et al., 2024](https://doi.org/10.1093/jamia/ocae229)) and Health Gym v1 ([Kuo et al., 2022](https://doi.org/10.1038/s41597-022-01784-7)) are given the same event conditions as CT-PatientFlow and keep their published settings.
 
-### Evaluation
+- **TimeDiff** has no licence, so none of its code is in this repository. `third_party/fetch_timediff.sh` clones it at the commit we used into `third_party/TimeDiff` (ignored by git), and the adapter `ct_patientflow/timediff.py` checks its core files by SHA-256 and imports them unchanged. [docs/timediff_baseline.md](docs/timediff_baseline.md) lists every change we made and why.
+- **Health Gym**: `ct_patientflow/healthgym_v1.py` is a port of the Health Gym v1 notebook under its MIT licence, pinned by SHA-256 and never edited; `ct_patientflow/healthgym.py` adds the conditioning. `third_party/fetch_healthgym.sh` clones the notebook for the test that compares the port with it. The paper uses the checkpoint at the end of the first training stage. [docs/healthgym_baseline.md](docs/healthgym_baseline.md) lists every change we made and why.
 
-The evaluation pipeline generates synthetic datasets and computes metrics:
+## Tests
 
-#### Synthetic Data Generation Scripts
+```bash
+pytest
+```
 
-Generate synthetic datasets under different conditioning strategies:
+Tests that need the restricted data, the stored results or the baselines' clones skip when they are not found; set the variables above to run them.
 
-- **generate_datasets_unconditioned.py**: Generate datasets without event conditioning
-- **generate_datasets_conditioned_random.py**: Generate datasets with conditional model using random strategy
-- **generate_datasets_conditioned_random_stratified.py**: Generate datasets with conditional model using random stratified strategy
+A few tests compare with the stored outputs of the submitted version (its trained VAE and adherence result): set `CT_PFLOW_SUBMITTED` to a working copy of commit c7d4e0a that holds them.
 
-#### Metric Computation Scripts
+## Submitted Version
 
-Compute quantitative metrics comparing prognostic models trained on real and synthetic data:
-
-- **run_metrics_unconditioned.py**: Evaluate prognostic models trained with synthetic data from an unconditioned model
-- **run_metrics_conditioned_random.py**: Evaluate prognostic models trained with synthetic data from a conditioned model using random strategy (event prompting)
-- **run_metrics_conditioned_random_stratified.py**: Evaluate prognostic models trained with synthetic data from a conditioned model using random stratified strategy (event prompting)
-- **run_metrics_real.py**: Evaluate prognostic models trained with the real data
-
-Metric used:
-- Prognostic metrics: Evaluate clinical utility preservation via outcome prediction tasks
-
-#### Analysis and Visualization
-
-- **events_eval.ipynb**: Comprehensive analysis of event-conditioned model performance
-- **unconditioned_eval.ipynb**: Analysis of baseline unconditioned model performance
-- **metrics_plots.py**: Visualization and comparison of metrics across different generation strategies
+The code of the version first submitted to the journal is at commit [`c7d4e0a`](https://github.com/RubenBranco/CT-PatientFlow/tree/c7d4e0afe2085ba07b92b5556e74f988f0fe4dc3). The revised version corrects its evaluation: AUROC from predicted probabilities (the submitted code thresholded them first), training seeds for the real-data classifiers, one test set for every arm, the NIV, PEG and Tracheostomy flags left out of the prognostic inputs, training-only imputation, and an event detector that applies each event's thresholds consistently.
 
 ## Citation
 
