@@ -2,16 +2,30 @@ import logging
 from multiprocessing import cpu_count
 from typing import Literal, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from lightning.pytorch import (
     LightningModule,
     Trainer,
     seed_everything,
 )
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    balanced_accuracy_score,
+    brier_score_loss,
+    roc_auc_score,
+)
 from torch import Tensor, nn
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader, TensorDataset
-from torchmetrics import AUROC, Accuracy
+
+# eval_metric name -> key of the dict returned by binary_metrics
+_EVAL_METRIC_KEYS = {
+    "auroc": "auroc",
+    "balanced_accuracy": "balanced_accuracy",
+    "acc": "accuracy",
+}
 
 
 class DetectorModule(nn.Module):
@@ -46,9 +60,11 @@ class DetectorModule(nn.Module):
             batch_first=True,
         )
         self.fc = nn.Linear(
-            temporal_hidden_size + static_hidden_size
-            if num_static_features is not None
-            else temporal_hidden_size,
+            (
+                temporal_hidden_size + static_hidden_size
+                if num_static_features is not None
+                else temporal_hidden_size
+            ),
             1,
         )
 
@@ -88,7 +104,7 @@ class PrognosticNetwork(LightningModule):
         rnn_type: Literal["gru", "lstm"] = "gru",
         static_hidden_size: int = 256,
         num_static_features: Optional[int] = None,
-        eval_metric: Literal["auroc", "acc"] = "auroc",
+        eval_metric: Literal["auroc", "balanced_accuracy", "acc"] = "auroc",
         threshold: float = 0.5,
     ):
         super().__init__()
@@ -104,12 +120,10 @@ class PrognosticNetwork(LightningModule):
         )
         self._has_static_data = self.hparams["num_static_features"] is not None
 
-        if eval_metric == "auroc":
-            self.metric = AUROC(task="binary")
-        elif eval_metric == "acc":
-            self.metric = Accuracy(task="binary")
-        else:
+        if eval_metric not in _EVAL_METRIC_KEYS:
             raise ValueError(f"Invalid eval_metric: {eval_metric}")
+        self._test_probs: list = []
+        self._test_labels: list = []
 
     def forward(
         self,
@@ -157,16 +171,132 @@ class PrognosticNetwork(LightningModule):
 
         y_pred = self.prog_net(x_t, seq_lengths, x_s)
 
-        self.metric.update(
-            (nn.functional.sigmoid(y_pred) >= self.hparams["threshold"]).float(), y
-        )
+        self._test_probs.append(torch.sigmoid(y_pred).flatten().cpu())
+        self._test_labels.append(y.flatten().cpu())
+
+    def on_test_epoch_start(self) -> None:
+        self._test_probs.clear()
+        self._test_labels.clear()
 
     def on_test_epoch_end(self) -> None:
-        self.log_dict({self.hparams["eval_metric"]: self.metric.compute()})
-        self.metric.reset()
+        metrics = binary_metrics(
+            torch.cat(self._test_labels),
+            torch.cat(self._test_probs),
+            self.hparams["threshold"],
+        )
+        eval_metric = self.hparams["eval_metric"]
+        self.log_dict({eval_metric: metrics[_EVAL_METRIC_KEYS[eval_metric]]})
 
     def configure_optimizers(self) -> Optimizer:
         return torch.optim.Adam(self.parameters(), lr=1e-4)
+
+
+def train_prognostic_model(
+    train_ds: TensorDataset,
+    seed: int = 42,
+    batch_size: int = 64,
+    accelerator: Literal["cpu", "gpu"] = "gpu",
+    rnn_type: Literal["gru", "lstm"] = "gru",
+    static_hidden_size: int = 256,
+    temporal_hidden_size: int = 256,
+    enable_progress_bar: bool = False,
+    epochs: int = 1024,
+    max_steps: Optional[int] = None,
+    data_loader_num_workers: Optional[int] = None,
+    data_loader_context: Optional[str] = None,
+) -> PrognosticNetwork:
+    logging.getLogger("pytorch_lightning").setLevel(logging.ERROR)
+    logging.getLogger("lightning.fabric.utilities.seed").setLevel(logging.ERROR)
+    logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.ERROR)
+    logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(logging.ERROR)
+    logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.ERROR)
+
+    seed_everything(seed)
+
+    train_dl = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=(
+            cpu_count() if data_loader_num_workers is None else data_loader_num_workers
+        ),
+        persistent_workers=True,
+        multiprocessing_context=(
+            "spawn" if data_loader_context is None else data_loader_context
+        ),
+    )
+
+    model = PrognosticNetwork(
+        train_ds[0][1].size(-1),
+        num_static_features=train_ds[0][0].size(-1),
+        static_hidden_size=static_hidden_size,
+        temporal_hidden_size=temporal_hidden_size,
+        rnn_type=rnn_type,
+    )
+    trainer_kwargs = dict(
+        enable_checkpointing=False,
+        logger=False,
+        accelerator=accelerator,
+        enable_progress_bar=enable_progress_bar,
+        enable_model_summary=False,
+    )
+    if max_steps is not None:
+        trainer_kwargs["max_steps"] = max_steps
+    else:
+        trainer_kwargs["max_epochs"] = epochs
+
+    trainer = Trainer(**trainer_kwargs)
+    trainer.fit(model, train_dl)
+    logging.getLogger("pytorch_lightning").setLevel(logging.INFO)
+    logging.getLogger("lightning.fabric.utilities.seed").setLevel(logging.INFO)
+    logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.INFO)
+    logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(logging.INFO)
+    logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.INFO)
+
+    return model
+
+
+def predict_proba(
+    model: PrognosticNetwork,
+    ds: TensorDataset,
+    batch_size: int,
+    device: str,
+) -> np.ndarray:
+    # Lightning moves the model back to the CPU when fit() ends.
+    model.to(device)
+    model.eval()
+
+    probs = []
+    with torch.no_grad():
+        for x_s, x_t, seq_lengths, _ in DataLoader(
+            ds, batch_size=batch_size, shuffle=False, num_workers=0
+        ):
+            y_pred = model.prog_net(
+                x_t.to(device), seq_lengths.to(device), x_s.to(device)
+            )
+            probs.append(torch.sigmoid(y_pred).flatten().cpu())
+
+    return torch.cat(probs).numpy().astype(np.float64)
+
+
+def binary_metrics(labels, probs, threshold: float = 0.5) -> dict:
+    labels = np.asarray(labels).astype(np.int64)
+    probs = np.asarray(probs, dtype=np.float64)
+    preds = (probs >= threshold).astype(np.int64)
+    # AUROC and AUPRC are undefined unless both classes are present.
+    both_classes = len(np.unique(labels)) == 2
+
+    return {
+        "auroc": float(roc_auc_score(labels, probs)) if both_classes else np.nan,
+        "balanced_accuracy": float(balanced_accuracy_score(labels, preds)),
+        "auprc": (
+            float(average_precision_score(labels, probs)) if both_classes else np.nan
+        ),
+        "brier": float(brier_score_loss(labels, probs)),
+        "accuracy": float(accuracy_score(labels, preds)),
+        "n": int(labels.size),
+        "n_pos": int(labels.sum()),
+    }
 
 
 class PrognosisMetric:
@@ -188,81 +318,35 @@ class PrognosisMetric:
         rnn_type: Literal["gru", "lstm"] = "gru",
         static_hidden_size: int = 256,
         temporal_hidden_size: int = 256,
-        eval_metric: Literal["auroc", "acc"] = "auroc",
+        eval_metric: Literal["auroc", "balanced_accuracy", "acc"] = "auroc",
         enable_progress_bar: bool = False,
         epochs: int = 1024,
         max_steps: Optional[int] = None,
         data_loader_num_workers: Optional[int] = None,
         data_loader_context: Optional[str] = None,
     ) -> float:
-        logging.getLogger("pytorch_lightning").setLevel(logging.ERROR)
-        logging.getLogger("lightning.fabric.utilities.seed").setLevel(logging.ERROR)
-        logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.ERROR)
-        logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(
-            logging.ERROR
-        )
-        logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.ERROR)
+        if eval_metric not in _EVAL_METRIC_KEYS:
+            raise ValueError(f"Invalid eval_metric: {eval_metric}")
 
-        seed_everything(seed)
-
-        train_dl = DataLoader(
+        model = train_prognostic_model(
             train_ds,
+            seed=seed,
             batch_size=batch_size,
-            shuffle=True,
-            num_workers=cpu_count()
-            if data_loader_num_workers is None
-            else data_loader_num_workers,
-            persistent_workers=True,
-            multiprocessing_context="spawn"
-            if data_loader_context is None
-            else data_loader_context,
-        )
-        test_dl = DataLoader(
-            test_ds,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=cpu_count()
-            if data_loader_num_workers is None
-            else data_loader_num_workers,
-            persistent_workers=True,
-            multiprocessing_context="spawn"
-            if data_loader_context is None
-            else data_loader_context,
-        )
-
-        model = PrognosticNetwork(
-            train_ds[0][1].size(-1),
-            num_static_features=train_ds[0][0].size(-1),
+            accelerator=accelerator,
+            rnn_type=rnn_type,
             static_hidden_size=static_hidden_size,
             temporal_hidden_size=temporal_hidden_size,
-            eval_metric=eval_metric,
-            rnn_type=rnn_type,
-        )
-        trainer_kwargs = dict(
-            enable_checkpointing=False,
-            logger=False,
-            accelerator=accelerator,
             enable_progress_bar=enable_progress_bar,
-            enable_model_summary=False,
+            epochs=epochs,
+            max_steps=max_steps,
+            data_loader_num_workers=data_loader_num_workers,
+            data_loader_context=data_loader_context,
         )
-        if max_steps is not None:
-            trainer_kwargs["max_steps"] = max_steps
-        else:
-            trainer_kwargs["max_epochs"] = epochs
+        # Inference runs on the training device, as trainer.test did before.
+        probs = predict_proba(
+            model, test_ds, batch_size, device="cuda" if accelerator == "gpu" else "cpu"
+        )
 
-        trainer = Trainer(
-            **trainer_kwargs
-            
-        )
-        trainer.fit(model, train_dl)
-        test_metric = trainer.test(model, test_dl, verbose=False)[0][eval_metric]
-        del model, trainer, train_ds, test_ds, train_dl, test_dl  # clean up
-        logging.getLogger("pytorch_lightning").setLevel(logging.INFO)
-        logging.getLogger("lightning.fabric.utilities.seed").setLevel(logging.INFO)
-        logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.INFO)
-        logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(
-            logging.INFO
-        )
-        logging.getLogger("lightning.pytorch.accelerators.cuda").setLevel(logging.INFO)
-
-        return test_metric
+        return binary_metrics(test_ds.tensors[-1], probs)[
+            _EVAL_METRIC_KEYS[eval_metric]
+        ]

@@ -1,24 +1,105 @@
 # %%
+import argparse
+import json
 import pickle
+import sys
+import warnings
 from pathlib import Path
 from typing import Tuple
 
-from torch import Tensor
 import pandas as pd
 import torch
+import torchdiffeq
 from lightning.pytorch import (
     seed_everything,
 )
-import torchdiffeq
-from ct_patientflow.data import BrainteaserDataModuleWithEvents, BrainteaserDataModule
-from ct_patientflow.models.vec_fields import (
-    UnconditionedTransformerVecField,
-    UnconditionedMLP,
+from torch import Tensor
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from run_prognosis import DEFAULT_DATA_DIR, GENS_FILES, N_DATASETS, SIZES
+
+from ct_patientflow.data import BrainteaserDataModule, BrainteaserDataModuleWithEvents
+from ct_patientflow.guidance import (
+    PAPER_MODELS_DIR,
+    PAPER_UNCONDITIONED_GAMMA,
+    PAPER_UNCONDITIONED_VERSION,
+    PAPER_VAE,
+    guided,
 )
 from ct_patientflow.models.ae import PatientEmbeddedAE
+from ct_patientflow.models.vec_fields import (
+    UnconditionedMLP,
+    UnconditionedTransformerVecField,
+)
+from ct_patientflow.provenance import build_sha1, git_state, write_atomic
+
+# Hashed into each generation_unconditioned_{n}.json.
+HASHED_FILES = (
+    "ct_patientflow/data.py",
+    "ct_patientflow/guidance.py",
+    "ct_patientflow/models/transformer.py",
+    "ct_patientflow/models/vec_fields.py",
+    "evaluation_notebooks/generate_datasets_unconditioned.py",
+)
+ARM = "unconditioned"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate the unconditioned datasets; the defaults are the"
+        " paper's model and sampler."
+    )
+    parser.add_argument("--models-dir", type=Path, default=PAPER_MODELS_DIR)
+    parser.add_argument("--version", default=PAPER_UNCONDITIONED_VERSION)
+    parser.add_argument("--vae", type=Path, default=PAPER_VAE)
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=PAPER_UNCONDITIONED_GAMMA,
+        help="guidance strength on the static latent: the temporal velocity is"
+        " gamma * v(z_static) + (1 - gamma) * v(zeros), and the model never saw"
+        " zeros in training; 1 samples the model as it was trained",
+    )
+    parser.add_argument(
+        "--sizes",
+        type=int,
+        nargs="+",
+        default=list(SIZES),
+        choices=SIZES,
+        help="the datasets of a size depend on the sizes listed before it (one seed,"
+        " then a loop): one size per call gives that size the same noise across"
+        " guidance strengths",
+    )
+    parser.add_argument(
+        "--num-datasets",
+        type=int,
+        default=N_DATASETS,
+        help="datasets per size",
+    )
+    parser.add_argument(
+        "--gens-dir",
+        type=Path,
+        required=True,
+        help=f"root of the generated datasets; each size goes to {GENS_FILES[ARM]}",
+    )
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
+    args = parse_args()
+    # Raised by `encode_features`; its message holds data values.
+    warnings.filterwarnings(
+        "ignore", "Setting an item of incompatible dtype", FutureWarning
+    )
+    outputs = [args.gens_dir / GENS_FILES[ARM].format(n=n) for n in args.sizes]
+    existing = [str(path) for path in outputs if path.exists()]
+    if existing:
+        sys.exit(f"Choose another --gens-dir; these files exist: {existing}")
+
     # %%
     SEED = 42
     seed_everything(SEED)
@@ -27,21 +108,21 @@ if __name__ == "__main__":
     real_ds_with_events = BrainteaserDataModuleWithEvents(
         SEED,
         32,
-        Path().resolve().parent / "data",
+        args.data_dir,
         include_events=True,
         split_by_events=True,
     )
     real_ds_with_events.setup("fit")
 
     # %%
-    real_ds_legacy = BrainteaserDataModule(SEED, 32, Path().resolve().parent / "data")
+    real_ds_legacy = BrainteaserDataModule(SEED, 32, args.data_dir)
     real_ds_legacy.setup("fit")
 
     # %%
     real_ds_unconditioned = BrainteaserDataModuleWithEvents(
         SEED,
         32,
-        Path().resolve().parent / "data",
+        args.data_dir,
         include_events=False,
         split_by_events=True,
     )
@@ -49,33 +130,25 @@ if __name__ == "__main__":
 
     # %%
     def load_vae() -> PatientEmbeddedAE:
-        ae: PatientEmbeddedAE = torch.load(
-            "../train_notebooks/vae_2025-04-24 13:20:19.pt"
-        ).eval()
+        ae: PatientEmbeddedAE = torch.load(args.vae, weights_only=False).eval()
         return ae
 
     # %%
-    def load_unconditioned_models() -> Tuple[
-        UnconditionedMLP, UnconditionedTransformerVecField
-    ]:
+    def load_unconditioned_models() -> (
+        Tuple[UnconditionedMLP, UnconditionedTransformerVecField]
+    ):
         """
         Load the unconditioned models for static and temporal data.
         """
-        version = "2025-07-24 15:07:41"
-        net_unconditioned_static: UnconditionedMLP = (
-            torch.load(f"../train_notebooks/unconditioned_net_static_{version}.pt")
-            .eval()
-            .cuda()
-        )
-        net_unconditioned_temporal: UnconditionedTransformerVecField = (
-            torch.load(f"../train_notebooks/unconditioned_net_temporal_{version}.pt")
-            .eval()
-            .cuda()
-        )
-        return net_unconditioned_static, net_unconditioned_temporal
+
+        def load(name: str):
+            path = args.models_dir / f"{name}_{args.version}.pt"
+            return torch.load(path, weights_only=False).eval().cuda()
+
+        return load("unconditioned_net_static"), load("unconditioned_net_temporal")
 
     # %%
-    real_df = pd.read_csv(Path().resolve().parent / "data" / "train.csv")
+    real_df = pd.read_csv(args.data_dir / "train.csv")
     real_df.head()
 
     # %%
@@ -90,9 +163,6 @@ if __name__ == "__main__":
 
     real_df = pd.concat(dfs, ignore_index=True)
 
-    # %%
-    SAMPLING_GAMMA = 2.0
-    
     # %%
     def generate_dataset_unconditioned(
         num_ode_steps: int,
@@ -157,16 +227,17 @@ if __name__ == "__main__":
                 )
 
                 # ODE solve for temporal features
+                def temporal_velocity(t: Tensor, x: Tensor) -> Tensor:
+                    v_cond = net_temporal(t, x, traj_static[-1], seq_sizes=seq_sizes)
+                    if args.gamma == 1:
+                        return v_cond
+                    v_null = net_temporal(
+                        t, x, conditional_static=None, seq_sizes=seq_sizes
+                    )
+                    return guided(v_cond, v_null, args.gamma)
+
                 traj_temporal = torchdiffeq.odeint(
-                    lambda t, x: SAMPLING_GAMMA
-                    * net_temporal(t, x, traj_static[-1], seq_sizes=seq_sizes)
-                    + (1 - SAMPLING_GAMMA)
-                    * net_temporal(
-                        t,
-                        x,
-                        conditional_static=None,
-                        seq_sizes=seq_sizes,
-                    ),
+                    temporal_velocity,
                     temporal_latents,
                     ode_times,
                     atol=1e-4,
@@ -208,29 +279,31 @@ if __name__ == "__main__":
         return final_x_s_hat, final_x_t_hat, final_seq_sizes
 
     # %%
-    NUM_SAMPLES_PROGRESSION = torch.LongTensor(
-        [1000, 2000, 5000, 10000, 25000, 50000, 75000, 100000]
-    )
-
-    # %%
-    NUM_RUNS_PER_EXAMPLE_SIZE = 20
-
-    # %%
     GENERATE_DATASETS = True
 
     # %%
     if GENERATE_DATASETS:
         ae: PatientEmbeddedAE = load_vae()
         net_static, net_temporal = load_unconditioned_models()
-        for num_examples in NUM_SAMPLES_PROGRESSION:
+        generation_info = {
+            **vars(args),
+            # Resolved, so the final run's provenance check compares exact paths.
+            "data_dir": str(args.data_dir.resolve()),
+            "data_build_sha1": build_sha1(args.data_dir),
+            "models_dir": str(args.models_dir.resolve()),
+            "vae": str(args.vae.resolve()),
+            "arm": ARM,
+            **git_state(HASHED_FILES),
+        }
+        for num_examples, filename in zip(args.sizes, outputs):
             datasets = []
-            for _ in range(NUM_RUNS_PER_EXAMPLE_SIZE):
+            for j in range(args.num_datasets):
                 successful_generation = False
                 while not successful_generation:
                     try:
-                        (x_s_hat, x_t_hat, seq_sizes) = generate_dataset_unconditioned(
+                        x_s_hat, x_t_hat, seq_sizes = generate_dataset_unconditioned(
                             100,
-                            num_examples.item(),
+                            num_examples,
                             real_ds_legacy,
                             net_static,
                             net_temporal,
@@ -256,8 +329,15 @@ if __name__ == "__main__":
                         datasets.append(gen_df)
                     except:
                         continue
-            with open(
-                f"UNCONDITIONED_NUM_EXAMPLES={num_examples.item()}.pkl",
-                "wb",
-            ) as f:
-                pickle.dump(datasets, f)
+                print(
+                    f"size {num_examples}: dataset {j + 1}/{args.num_datasets} done",
+                    flush=True,
+                )
+
+            filename.parent.mkdir(parents=True, exist_ok=True)
+            info = json.dumps(generation_info, indent=2, default=str) + "\n"
+            write_atomic(
+                filename.with_name(f"generation_{ARM}_{num_examples}.json"),
+                lambda f: f.write(info.encode()),
+            )
+            write_atomic(filename, lambda f: pickle.dump(datasets, f))

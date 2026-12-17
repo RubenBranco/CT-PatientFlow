@@ -327,6 +327,23 @@ _DEFAULT_BRAINTEASER_TEMPORAL_FEATURES = [
 ]
 
 
+def _kept_static_features(
+    features: FeatureList, exclude: Optional[List[str]]
+) -> List[str]:
+    """
+    Returns the static feature names in tensor order, without those in `exclude`.
+
+    Raises:
+        `ValueError`: If a name in `exclude` is not a static feature.
+    """
+    names = features.static_features().feature_names()
+    exclude = exclude or []
+    unknown = sorted(set(exclude) - set(names))
+    if unknown:
+        raise ValueError(f"Unknown static features to exclude: {unknown}")
+    return [name for name in names if name not in exclude]
+
+
 class BrainteaserDataModuleWithEvents(LightningDataModule):
     def __init__(
         self,
@@ -345,6 +362,8 @@ class BrainteaserDataModuleWithEvents(LightningDataModule):
         self.train_dataset = None
         self.val_dataset = None
         self.test_dataset = None
+        self.train_refs = None
+        self.test_refs = None
 
         self.seed = seed
         self.batch_size = batch_size
@@ -639,6 +658,8 @@ class BrainteaserDataModuleWithEvents(LightningDataModule):
                 df = self.df_data
 
             dfs, events, events_idx = self.encode_features(df)
+            # Original REF of each tensor row, before any `val_size` split.
+            self.train_refs = [int(pdf["REF"].iloc[0]) for pdf in dfs]
 
             (
                 static_tensor,
@@ -679,6 +700,7 @@ class BrainteaserDataModuleWithEvents(LightningDataModule):
                         self.data_path / "test.csv",
                     )
                 dfs, events, events_idx = self.encode_features(df)
+                self.test_refs = [int(pdf["REF"].iloc[0]) for pdf in dfs]
                 (
                     static_tensor,
                     temporal_tensor,
@@ -846,16 +868,32 @@ class BrainteaserDataModuleWithEvents(LightningDataModule):
         )
 
     def df_to_endpoint_tensor_dataset(
-        self, df: pd.DataFrame, k: int, endpoint: int, scale_time_delta: bool = True
+        self,
+        df: pd.DataFrame,
+        k: int,
+        endpoint: int,
+        scale_time_delta: bool = True,
+        exclude_static_features: Optional[List[str]] = None,
+        exclude_censored: bool = False,
+        return_index: bool = False,
     ):
+        """
+        `exclude_censored` drops the windows with less than `k` days of follow-up
+        of patients who never reach the endpoint. Follow-up is rounded to whole days
+        and compared with `k` in the units of the elapsed times, which are days only
+        when `scale_time_delta` is True. `return_index` also returns the
+        `REF` in `df` of each snapshot, i.e. its tensor row given to `sample_to_df`.
+        """
         static_tensors = []
         temporal_tensors = []
         labels = []
         seq_lengths = []
+        patient_idx = []
+        static_features = _kept_static_features(self.features, exclude_static_features)
 
         max_visits = max([len(pdf) for _, pdf in df.groupby("REF")])
 
-        for _, patient_df in list(df.groupby("REF")):
+        for ref, patient_df in list(df.groupby("REF")):
             patient_df = patient_df.reset_index(drop=True)
             if endpoint == 1:
                 # C1 need for NIV P12 <= 3 which means should be between 1 and 4
@@ -908,15 +946,22 @@ class BrainteaserDataModuleWithEvents(LightningDataModule):
                 if p_endpoint.any()
                 else None
             )
+            last_time = sum(patient_df["medianDate"])
 
             for i, window_df in enumerate(patient_df.expanding(1)):
                 if endpoint_window is not None and i >= endpoint_window:
                     break
+                # Original deltas are whole days; rounding keeps a window with
+                # exactly `k` days of follow-up despite scaler round-off.
+                if (
+                    exclude_censored
+                    and endpoint_time is None
+                    and round(last_time - sum(window_df["medianDate"])) < k
+                ):
+                    continue
 
                 static_features_tensor = torch.FloatTensor(
-                    window_df.loc[
-                        0, self.features.static_features().feature_names()
-                    ].values
+                    window_df.loc[0, static_features].values
                 )
                 label = (
                     int(
@@ -952,6 +997,7 @@ class BrainteaserDataModuleWithEvents(LightningDataModule):
                 temporal_tensors.append(temporal_features_tensor)
                 labels.append(label)
                 seq_lengths.append(len(window_df))
+                patient_idx.append(ref)
 
         if not static_tensors:
             return None
@@ -961,9 +1007,12 @@ class BrainteaserDataModuleWithEvents(LightningDataModule):
         labels_tensor = torch.FloatTensor(labels)
         seq_lengths_tensor = torch.LongTensor(seq_lengths)
 
-        return TensorDataset(
+        dataset = TensorDataset(
             static_tensor, temporal_tensor, seq_lengths_tensor, labels_tensor
         )
+        if return_index:
+            return dataset, np.asarray(patient_idx, dtype=np.int64)
+        return dataset
 
     def train_dataloader(self) -> DataLoader:
         return DataLoader(
@@ -1012,6 +1061,8 @@ class BrainteaserDataModule(LightningDataModule):
         self.train_dataset = None
         self.val_dataset = None
         self.test_dataset = None
+        self.train_refs = None
+        self.test_refs = None
 
         self.seed = seed
         self.batch_size = batch_size
@@ -1203,6 +1254,8 @@ class BrainteaserDataModule(LightningDataModule):
                 df = self.df_data
 
             dfs = self.encode_features(df)
+            # Original REF of each tensor row, before any `val_size` split.
+            self.train_refs = [int(pdf["REF"].iloc[0]) for pdf in dfs]
 
             (
                 static_tensor,
@@ -1230,6 +1283,7 @@ class BrainteaserDataModule(LightningDataModule):
             if self.df_data is None:
                 df = pd.read_csv(self.data_path / "test.csv")
                 dfs = self.encode_features(df)
+                self.test_refs = [int(pdf["REF"].iloc[0]) for pdf in dfs]
                 (
                     static_tensor,
                     temporal_tensor,
@@ -1305,16 +1359,32 @@ class BrainteaserDataModule(LightningDataModule):
         return pd.concat(dfs, ignore_index=True)
 
     def df_to_endpoint_tensor_dataset(
-        self, df: pd.DataFrame, k: int, endpoint: int, scale_time_delta: bool = True
+        self,
+        df: pd.DataFrame,
+        k: int,
+        endpoint: int,
+        scale_time_delta: bool = True,
+        exclude_static_features: Optional[List[str]] = None,
+        exclude_censored: bool = False,
+        return_index: bool = False,
     ):
+        """
+        `exclude_censored` drops the windows with less than `k` days of follow-up
+        of patients who never reach the endpoint. Follow-up is rounded to whole days
+        and compared with `k` in the units of the elapsed times, which are days only
+        when `scale_time_delta` is True. `return_index` also returns the
+        `REF` in `df` of each snapshot, i.e. its tensor row given to `sample_to_df`.
+        """
         static_tensors = []
         temporal_tensors = []
         labels = []
         seq_lengths = []
+        patient_idx = []
+        static_features = _kept_static_features(self.features, exclude_static_features)
 
         max_visits = max([len(pdf) for _, pdf in df.groupby("REF")])
 
-        for _, patient_df in list(df.groupby("REF")):
+        for ref, patient_df in list(df.groupby("REF")):
             patient_df = patient_df.reset_index(drop=True)
             if endpoint == 1:
                 # C1 need for NIV P12 <= 3 which means should be between 1 and 4
@@ -1367,15 +1437,22 @@ class BrainteaserDataModule(LightningDataModule):
                 if p_endpoint.any()
                 else None
             )
+            last_time = sum(patient_df["medianDate"])
 
             for i, window_df in enumerate(patient_df.expanding(1)):
                 if endpoint_window is not None and i >= endpoint_window:
                     break
+                # Original deltas are whole days; rounding keeps a window with
+                # exactly `k` days of follow-up despite scaler round-off.
+                if (
+                    exclude_censored
+                    and endpoint_time is None
+                    and round(last_time - sum(window_df["medianDate"])) < k
+                ):
+                    continue
 
                 static_features_tensor = torch.FloatTensor(
-                    window_df.loc[
-                        0, self.features.static_features().feature_names()
-                    ].values
+                    window_df.loc[0, static_features].values
                 )
                 label = (
                     int(
@@ -1411,6 +1488,7 @@ class BrainteaserDataModule(LightningDataModule):
                 temporal_tensors.append(temporal_features_tensor)
                 labels.append(label)
                 seq_lengths.append(len(window_df))
+                patient_idx.append(ref)
 
         if not static_tensors:
             return None
@@ -1420,9 +1498,12 @@ class BrainteaserDataModule(LightningDataModule):
         labels_tensor = torch.FloatTensor(labels)
         seq_lengths_tensor = torch.LongTensor(seq_lengths)
 
-        return TensorDataset(
+        dataset = TensorDataset(
             static_tensor, temporal_tensor, seq_lengths_tensor, labels_tensor
         )
+        if return_index:
+            return dataset, np.asarray(patient_idx, dtype=np.int64)
+        return dataset
 
     def train_dataloader(self) -> DataLoader:
         return DataLoader(

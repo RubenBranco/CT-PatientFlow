@@ -1,12 +1,12 @@
-from typing import Callable, Union, Tuple, Optional
 import copy
+from typing import Callable, Optional, Tuple, Union
 
 import torch
-from torch import Tensor
 import torch.nn as nn
 import torch.nn.functional as F
-from xformers.ops.fmha.attn_bias import AttentionBias, LowerTriangularMask
+from torch import Tensor
 from xformers.ops.fmha import memory_efficient_attention
+from xformers.ops.fmha.attn_bias import AttentionBias, LowerTriangularMask
 
 
 def precompute_freqs_cis(
@@ -33,14 +33,14 @@ def maybe_merge_masks(
     key_padding_mask = key_padding_mask.view(batch_size, 1, 1, seq_len).expand(
         -1, num_heads, seq_len, -1
     )
-    
+
     if mask is not None:
         final_mask = (
             mask + key_padding_mask
         )  # (batch_size, num_heads, seq_len, seq_len)
     else:
         final_mask = key_padding_mask
-    
+
     # When using xformers and having seq_len % 8 != 0, you get the following error:
     # HINT: To use an `attn_bias` with a sequence length that is not a multiple of 8, you need to ensure memory is aligned by slicing a bigger tensor. Example: use `attn_bias = torch.zeros([1, 1, 5, 8])[:,:,:,:5]` instead of `torch.zeros([1, 1, 5, 5])`
     # So we need to align the mask to a multiple of 8 and then slice it to the original size.
@@ -164,7 +164,7 @@ class Attention(nn.Module):
                 edit_scaling=edit_scaling,
             )
 
-        return self.wo(output.view(x.size(0), x.size(1), -1))
+        return self.wo(output.reshape(x.size(0), x.size(1), -1))
 
 
 class TransformerEncoderLayer(nn.Module):

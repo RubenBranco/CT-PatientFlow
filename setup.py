@@ -1,6 +1,7 @@
-from setuptools import setup
 import re
 from pathlib import Path
+
+from setuptools import setup
 
 
 def get_version():
@@ -26,29 +27,45 @@ setup(
         "ct_patientflow",
         "ct_patientflow.models",
     ],
+    python_requires=">=3.11",
+    # Exact versions of the environment that produced the paper's results (Python 3.11.11,
+    # CUDA 12): other versions may change the results in the last digits.
     install_requires=[
-        "torch==2.3.1",
-        "lightning==2.2.2",
-        "numpy==1.23.5",
-        "pandas==1.5.3",
-        "scikit-learn==1.4.2",
-        "torchmetrics>=1.0.0",
-        "xformers>=0.0.20",
+        "torch==2.5.1",
+        "lightning==2.5.0.post0",
+        "numpy==2.2.3",
+        "pandas==2.2.3",
+        "scikit-learn==1.5.2",
+        "scipy==1.15.1",
+        "xformers==0.0.28.post3",
+        "torchdiffeq==0.2.5",
+        "numba==0.61.2",
+        # Not on PyPI: the commit that was installed (same code as its later commits).
+        "msas-pytorch @ git+https://github.com/RubenBranco/msas-pytorch@0d7a54b32d6cb2849d893b2ac06955644b32ada1",
     ],
     extras_require={
+        # Training, generation, evaluation and figures (the scripts of the paper).
         "experiments": [
-            "torchdiffeq==0.2.2",
             "torchcfm==1.0.5",
-            "wandb==0.17.4",
+            "wandb==0.19.7",
+            "matplotlib==3.10.0",
             "seaborn==0.13.2",
-            "msas-pytorch",
-            "matplotlib==3.9.0",
-            "openpyxl",
-            "ipykernel",
-            "joblib",
-            "tqdm",
-            "scipy",
+            "joblib==1.4.2",
+            "tqdm==4.67.1",
+            "pyarrow==19.0.0",
         ],
+        # The TimeDiff baseline (ct_patientflow/timediff.py); the clone comes from
+        # third_party/fetch_timediff.sh.
+        "timediff": [
+            "ema-pytorch==0.2.3",
+            "accelerate==1.4.0",
+            "einops==0.8.1",
+            "torchcde==0.2.5",
+            "matplotlib==3.10.0",
+            "seaborn==0.13.2",
+            "tqdm==4.67.1",
+        ],
+        "dev": ["pytest==9.2.0", "torchmetrics==1.6.1"],
     },
     url="https://github.com/RubenBranco/CT-PatientFlow",
 )
